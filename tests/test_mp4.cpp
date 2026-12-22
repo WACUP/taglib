@@ -139,6 +139,7 @@ class TestMP4 : public CppUnit::TestFixture
   CPPUNIT_TEST(testFreeForm);
   CPPUNIT_TEST(testCheckValid);
   CPPUNIT_TEST(testChildAtomExceedingParent);
+  CPPUNIT_TEST(testUserDataTerminator);
   CPPUNIT_TEST(testHasTag);
   CPPUNIT_TEST(testIsEmpty);
   CPPUNIT_TEST(testUpdateStco);
@@ -188,6 +189,7 @@ class TestMP4 : public CppUnit::TestFixture
   CPPUNIT_TEST(testLazyReadingAndWritingChapters);
   CPPUNIT_TEST(testReadingChaptersAfterSave);
   CPPUNIT_TEST(testFragmentedDuration);
+  CPPUNIT_TEST(testUpdateAllFragments);
   CPPUNIT_TEST(testDurationMvhdVersion1);
   CPPUNIT_TEST_SUITE_END();
 
@@ -205,6 +207,93 @@ public:
     CPPUNIT_ASSERT_EQUAL(16, f.audioProperties()->bitsPerSample());
     CPPUNIT_ASSERT_EQUAL(false, f.audioProperties()->isEncrypted());
     CPPUNIT_ASSERT_EQUAL(MP4::Properties::AAC, f.audioProperties()->codec());
+  }
+
+  // no-tags.m4a followed by three fragments, each with a track fragment header
+  // stating the absolute offset of its moof as the base data offset.
+  static ByteVector withFragments()
+  {
+    const auto atom = [](const char *name, const ByteVector &content) {
+      return ByteVector::fromUInt(content.size() + 8) + ByteVector(name) + content;
+    };
+    ByteVector data = PlainFile(TEST_FILE_PATH_C("no-tags.m4a")).readAll();
+    for(int i = 0; i < 3; ++i) {
+      const ByteVector tfhd = atom("tfhd", ByteVector("\0\0\0\x01", 4) +
+        ByteVector::fromUInt(1) + ByteVector::fromLongLong(data.size()));
+      data.append(atom("moof", atom("traf", tfhd)));
+      data.append(atom("mdat", ByteVector(16, static_cast<char>('a' + i))));
+    }
+    return data;
+  }
+
+  static void checkFragments(MP4::File &f, offset_t minShift)
+  {
+    const MP4::Atoms atoms(&f);
+    int fragments = 0;
+    for(const auto &moof : atoms.atoms()) {
+      if(moof->name() != "moof")
+        continue;
+      ++fragments;
+      CPPUNIT_ASSERT(moof->offset() >= 2898 + minShift);
+      const MP4::AtomList tfhd = moof->findall("tfhd", true);
+      CPPUNIT_ASSERT_EQUAL(1U, tfhd.size());
+      f.seek(tfhd.front()->offset() + 16);
+      CPPUNIT_ASSERT_EQUAL(static_cast<long long>(moof->offset()),
+                           f.readBlock(8).toLongLong());
+    }
+    CPPUNIT_ASSERT_EQUAL(3, fragments);
+  }
+
+  // The offsets of all fragments have to be updated, not only those in the
+  // first one.
+  void testUpdateAllFragments()
+  {
+    {
+      ByteVectorStream stream(withFragments());
+      MP4::File f(&stream);
+      CPPUNIT_ASSERT(f.isValid());
+      checkFragments(f, 0);
+      f.tag()->setTitle(String(std::string(2000, 'x')));
+      CPPUNIT_ASSERT(f.save());
+      checkFragments(f, 2000);
+      f.tag()->setTitle("Title");
+      CPPUNIT_ASSERT(f.save());
+      checkFragments(f, 1);
+    }
+    {
+      ByteVectorStream stream(withFragments());
+      {
+        MP4::File f(&stream);
+        f.setQtChapters(MP4::ChapterList{
+          MP4::Chapter("First", 0), MP4::Chapter("Second", 1000)
+        });
+        CPPUNIT_ASSERT(f.save());
+        checkFragments(f, 1);
+      }
+      stream.seek(0);
+      {
+        MP4::File f(&stream);
+        f.setQtChapters(MP4::ChapterList());
+        CPPUNIT_ASSERT(f.save());
+        checkFragments(f, 1);
+      }
+      stream.seek(0);
+      {
+        MP4::File f(&stream);
+        f.setNeroChapters(MP4::ChapterList{
+          MP4::Chapter("First", 0), MP4::Chapter("Second", 1000)
+        });
+        CPPUNIT_ASSERT(f.save());
+        checkFragments(f, 1);
+      }
+      stream.seek(0);
+      {
+        MP4::File f(&stream);
+        f.setNeroChapters(MP4::ChapterList());
+        CPPUNIT_ASSERT(f.save());
+        checkFragments(f, 1);
+      }
+    }
   }
 
   // Fragmented MP4 keeps the duration out of mvhd and mdhd, which stay at
@@ -432,6 +521,48 @@ public:
   {
     MP4::File f(TEST_FILE_PATH_C("empty.aiff"));
     CPPUNIT_ASSERT(!f.isValid());
+  }
+
+  // The user data list can be terminated by a 32-bit zero, see "User Data
+  // Atoms" in the QuickTime File Format Specification.
+  void testUserDataTerminator()
+  {
+    const auto atom = [](const char *name, const ByteVector &content) {
+      return ByteVector::fromUInt(content.size() + 8) + ByteVector(name) + content;
+    };
+    const ByteVector terminator(4, '\0');
+    const ByteVector data = PlainFile(TEST_FILE_PATH_C("no-tags.m4a")).readAll();
+    // ftyp, mdat, mdat | moov: mvhd, iods, trak, empty udta | free
+    CPPUNIT_ASSERT_EQUAL(ByteVector("\0\0\x05\x08moov", 8), data.mid(1497, 8));
+    CPPUNIT_ASSERT_EQUAL(ByteVector("\0\0\0\x08udta", 8), data.mid(2777, 8));
+    const int trak = data.find("trak") - 4;
+    const ByteVector trackUdta =
+      atom("udta", atom("name", ByteVector("Track")) + terminator);
+    const ByteVector moov = atom("moov", data.mid(1505, trak - 1505) +
+      atom("trak", data.mid(trak + 8, 2777 - trak - 8) + trackUdta) +
+      atom("udta", terminator));
+
+    for(const bool atEnd : {false, true}) {
+      ByteVectorStream stream(data.mid(0, 1497) + moov +
+                              (atEnd ? ByteVector() : data.mid(2785)));
+      {
+        MP4::File f(&stream);
+        CPPUNIT_ASSERT(f.isValid());
+        CPPUNIT_ASSERT_EQUAL(3708, f.audioProperties()->lengthInMilliseconds());
+        const MP4::Atoms atoms(&f);
+        CPPUNIT_ASSERT(atoms.find("moov", "trak", "udta", "name"));
+        CPPUNIT_ASSERT(atoms.find("moov", "udta"));
+        f.tag()->setTitle("Title");
+        CPPUNIT_ASSERT(f.save());
+      }
+      stream.seek(0);
+      {
+        MP4::File f(&stream);
+        CPPUNIT_ASSERT(f.isValid());
+        CPPUNIT_ASSERT_EQUAL(String("Title"), f.tag()->title());
+        CPPUNIT_ASSERT_EQUAL(3708, f.audioProperties()->lengthInMilliseconds());
+      }
+    }
   }
 
   void testChildAtomExceedingParent()

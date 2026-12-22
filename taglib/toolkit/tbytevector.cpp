@@ -798,7 +798,7 @@ bool ByteVector::operator==(const ByteVector &v) const
   if(size() != v.size())
     return false;
 
-  return ::memcmp(data(), v.data(), size()) == 0;
+  return size() == 0 || ::memcmp(data(), v.data(), size()) == 0;
 }
 
 bool ByteVector::operator!=(const ByteVector &v) const
@@ -814,7 +814,7 @@ bool ByteVector::operator==(const char *s) const
   if(size() != ::strlen(s))
     return false;
 
-  return ::memcmp(data(), s, size()) == 0;
+  return size() == 0 || ::memcmp(data(), s, size()) == 0;
 }
 
 bool ByteVector::operator!=(const char *s) const
@@ -824,9 +824,12 @@ bool ByteVector::operator!=(const char *s) const
 
 bool ByteVector::operator<(const ByteVector &v) const
 {
-  if(const int result = ::memcmp(data(), v.data(), std::min(size(), v.size()));
-     result != 0)
-    return result < 0;
+  if(const unsigned int commonSize = std::min(size(), v.size());
+     commonSize != 0) {
+    if(const int result = ::memcmp(data(), v.data(), commonSize);
+       result != 0)
+      return result < 0;
+  }
   return size() < v.size();
 }
 
